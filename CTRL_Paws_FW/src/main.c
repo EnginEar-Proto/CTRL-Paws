@@ -29,9 +29,13 @@ static const gpio_num_t btn5_intr_pin = GPIO_NUM_18;
 static bool is_charging = false;
 static QueueHandle_t interrupt_queue;
 static i2c_master_dev_handle_t ip5306_dev;
+static uint8_t indicator_leds_num = MAX_LED_COUNT;
+static const uint16_t max_cell_adc_count = 3909u;
+static const uint16_t min_cell_adc_count = 2327u;
+static const uint8_t adc_out_per_step = (max_cell_adc_count - min_cell_adc_count) / 10;
 
 static uint8_t controller_mac[6] = {
-    0x10,0xB4,0x1D,0xCF,0xCC,0xC5
+    0x10,0xB4,0x1D,0xCF,0xCC,0xC4
 };
 
 static const led_strip_config_t strip_config = {
@@ -60,9 +64,47 @@ static const uint32_t ip5306_scl_speed_hz = 100000;
 static adc_oneshot_unit_handle_t adc2_handle;
 static adc_cali_handle_t adc2_cali_handle;
 
+
 static uint8_t gamma8(uint8_t x)
 {
     return (uint8_t)(powf(x / 255.0f, 2.2f) * 255.0f + 0.5f);
+}
+
+void turnoff_adc2_pin(){
+    esp_err_t esp_ret = adc_oneshot_del_unit(adc2_handle);
+    if(esp_ret != ESP_OK){
+        printf("Failed to deinitialize ADC2 pin");
+        abort();
+    }
+}
+
+// Draws a transgender flag. Request from Apollo.
+void set_charge_pixels(uint8_t pixel_cnt, uint8_t delay_ms){
+    for(uint8_t i = 0u; i < pixel_cnt; i++){
+        if(i % 2 == 1){
+            led_strip_set_pixel(led_strip, i,
+                gamma8((245 * BRIGHTNESS) / 255), 
+                gamma8((169 * BRIGHTNESS) / 255), 
+                gamma8((184 * BRIGHTNESS) / 255)
+            );
+        }
+        else if(i % (MAX_LED_COUNT - 1) == 0){
+            led_strip_set_pixel(led_strip, i, 
+                gamma8((91 * BRIGHTNESS) / 255),
+                gamma8((206 * BRIGHTNESS) / 255),
+                gamma8((250 * BRIGHTNESS) / 255)
+            );
+        }
+        else{
+            led_strip_set_pixel_hsv(led_strip, i,
+                gamma8((255 * BRIGHTNESS) / 255),
+                gamma8((255 * BRIGHTNESS) / 255),
+                gamma8((255 * BRIGHTNESS) / 255)
+            );
+        }
+        led_strip_refresh(led_strip);
+        vTaskDelay(delay_ms / portTICK_PERIOD_MS);
+    }
 }
 
 void setup_ip5306_i2c(void *pvParams){
@@ -104,6 +146,8 @@ void setup_wifi_station(){
     esp_err_t esp_ret;
     wifi_init_config_t wifi_config = WIFI_INIT_CONFIG_DEFAULT();
 
+    //turnoff_adc2_pin();
+
     esp_ret = esp_netif_init();
     if(esp_ret != ESP_OK){
         printf("Failed to initialize NETIF");
@@ -118,6 +162,7 @@ void setup_wifi_station(){
     }
     esp_ret = esp_wifi_set_storage(WIFI_STORAGE_RAM);
     esp_ret = esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+    esp_ret = esp_wifi_set_channel(128, WIFI_SECOND_CHAN_NONE);
 
     esp_ret = esp_wifi_set_mode(WIFI_MODE_STA);
     if(esp_ret != ESP_OK){
@@ -174,6 +219,7 @@ void setup_esp_now(void *pvParams){
     esp_now_peer_info_t *controller_info = malloc(sizeof(esp_now_peer_info_t));
     controller_info->encrypt = true;
     controller_info->ifidx = WIFI_IF_STA;
+    controller_info->channel = 0;
     memcpy(controller_info->peer_addr, controller_mac, sizeof(controller_mac));
 
     esp_now_add_peer(controller_info);
@@ -196,34 +242,8 @@ void setup_led_strip(void *pvParams){
         printf("Failed to clear LED strip");
         abort();
     }
-
-
-    // Draws a transgender flag. Request from Apollo.
-    for(uint8_t i = 0; i < MAX_LED_COUNT; i++){
-        if(i % 2 == 1){
-            led_strip_set_pixel(led_strip, i,
-                gamma8((245 * BRIGHTNESS) / 255), 
-                gamma8((169 * BRIGHTNESS) / 255), 
-                gamma8((184 * BRIGHTNESS) / 255)
-            );
-        }
-        else if(i % (MAX_LED_COUNT - 1) == 0){
-            led_strip_set_pixel(led_strip, i, 
-                gamma8((91 * BRIGHTNESS) / 255),
-                gamma8((206 * BRIGHTNESS) / 255),
-                gamma8((250 * BRIGHTNESS) / 255)
-            );
-        }
-        else{
-            led_strip_set_pixel_hsv(led_strip, i,
-                gamma8((255 * BRIGHTNESS) / 255),
-                gamma8((255 * BRIGHTNESS) / 255),
-                gamma8((255 * BRIGHTNESS) / 255)
-            );
-        }
-        led_strip_refresh(led_strip);
-        vTaskDelay(100 / portTICK_PERIOD_MS);
-    }
+    
+    set_charge_pixels(MAX_LED_COUNT, 100u);
 
     vTaskDelete(NULL);
 }
@@ -267,27 +287,17 @@ void setup_adc2_pin(){
     }
 }
 
-void turnoff_adc2_pin(){
-    esp_err_t esp_ret = adc_oneshot_del_unit(adc2_handle);
-    if(esp_ret != ESP_OK){
-        printf("Failed to deinitialize ADC2 pin");
-        abort();
-    }
-}
-
 void on_charger_connected_cb(void *pvParams){
-    // Turn off ESPNOW to release ADC2
-    esp_now_deinit();
-    turn_off_wifi();
-
     // Init ADC2 and assign pin with attunation
     setup_adc2_pin();
     int adc_out = 0;
-    int voltage = 0;
 
     do{
         adc_oneshot_read(adc2_handle, ADC_CHANNEL_0, &adc_out);
-        adc_cali_raw_to_voltage(adc2_cali_handle, adc_out, &voltage);
+
+        indicator_leds_num = MAX((adc_out - min_cell_adc_count) / adc_out_per_step - 1, MAX_LED_COUNT);
+
+        set_charge_pixels(indicator_leds_num, 0u);
 
         printf("Voltage read on GPIO-ADC2: %d", adc_out);
         vTaskDelay(1000 / portTICK_PERIOD_MS);
@@ -297,7 +307,6 @@ void on_charger_connected_cb(void *pvParams){
 }
 
 void on_charger_disconnected_cb(void *pvParams){
-    turnoff_adc2_pin();
     xTaskCreate(
          setup_esp_now,
          "ESPNOW setup",
@@ -322,6 +331,8 @@ void charger_intr_handler(void *params){
             NULL
         );
     }else{
+        esp_now_deinit();
+        turn_off_wifi();
         is_charging = true;
         xTaskCreate(
             on_charger_connected_cb,
@@ -334,14 +345,16 @@ void charger_intr_handler(void *params){
     }
 }
 
-esp_err_t send_ctrl_msg(uint8_t emotion_id){
+esp_err_t send_ctrl_msg(int emotion_id){
     esp_err_t esp_ret = ESP_OK;
     if(!esp_now_is_peer_exist(controller_mac)){
         printf("Peer doesn't exist");
         return esp_ret;
     }
 
-    esp_ret = esp_now_send(controller_mac, &emotion_id, sizeof(uint8_t));
+    uint8_t tx_data = (uint8_t)(emotion_id << 24);
+
+    esp_ret = esp_now_send(controller_mac, &tx_data, sizeof(uint8_t));
     if(esp_ret != ESP_OK){
         printf("Failed to send message");
         return esp_ret;
@@ -351,7 +364,10 @@ esp_err_t send_ctrl_msg(uint8_t emotion_id){
 }
 
 void btn_intr_handler(void *btn_num){
+    printf("Button pressed");
     send_ctrl_msg(IS_LEFT ? (int)btn_num : (int)btn_num + 6);
+
+    vTaskDelete(NULL);
 }
 
 void register_intrs(void *pvParams){
@@ -371,7 +387,7 @@ void register_intrs(void *pvParams){
         gpio_set_direction(intr_pins[i], GPIO_MODE_INPUT);
 
         gpio_intr_enable(intr_pins[i]);
-        gpio_set_intr_type(intr_pins[i], GPIO_INTR_POSEDGE);
+        gpio_set_intr_type(intr_pins[i], GPIO_INTR_NEGEDGE);
     }
 
     
@@ -410,8 +426,6 @@ void app_main() {
         ret = nvs_flash_init();
     }
 
-    interrupt_queue = xQueueCreate(6, sizeof(uint8_t));
-
     xTaskCreate(
          setup_esp_now,
          "ESPNOW setup",
@@ -421,18 +435,31 @@ void app_main() {
          NULL
     );
 
+    printf("Successfull init");
+
     xTaskCreate(
-        register_intrs,
-        "Register interrupts",
+        setup_led_strip,
+        "LED setup",
+        MAX_STACK_SIZE,
+        NULL,
+        1,
+        NULL
+   );
+
+    xTaskCreate(
+        setup_ip5306_i2c,
+        "Set up I2C",
         MAX_STACK_SIZE,
         NULL,
         1,
         NULL
     );
 
+    interrupt_queue = xQueueCreate(6, sizeof(uint8_t));
+
     xTaskCreate(
-        setup_ip5306_i2c,
-        "Set up I2C",
+        register_intrs,
+        "Register interrupts",
         MAX_STACK_SIZE,
         NULL,
         1,
@@ -448,12 +475,17 @@ void app_main() {
         NULL
     );
 
-   xTaskCreate(
-        setup_led_strip,
-        "LED setup",
-        MAX_STACK_SIZE,
-        NULL,
-        1,
-        NULL
-   );
+    // vTaskDelay(200 / portTICK_PERIOD_MS);
+
+    // // Entering charging state on startup for dispalying the actual charge of the connected cell, then finish task if the cell is not de facto charging.
+    // xTaskCreate(
+    //     on_charger_connected_cb,
+    //     "Enter charging state",
+    //     MAX_STACK_SIZE,
+    //     NULL,
+    //     1,
+    //     NULL
+    // );
+
+    // vTaskDelay(200 / portTICK_PERIOD_MS);
 }
